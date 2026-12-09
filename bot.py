@@ -1,214 +1,107 @@
-
 import os
-import logging
+import json
+import asyncio
+from aiogram import Bot, Dispatcher, types
+from aiogram.filters import CommandStart
+from google import genai
+from google.genai import types as genai_types
 
-from telegram import Update, ReplyKeyboardMarkup
-from telegram.ext import (
-    Application,
-    CommandHandler,
-    MessageHandler,
-    ContextTypes,
-    filters
-)
+# خواندن کلیدها از Secrets گیت‌هاب
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 
-# -----------------------------
-# تنظیمات اولیه
-# -----------------------------
+bot = Bot(token=TELEGRAM_TOKEN)
+dp = Dispatcher()
+client = genai.Client(api_key=GEMINI_API_KEY)
 
-TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+# قوانین و دستورالعمل‌های اجرایی مجتمع معدنی ساغند
+SYSTEM_INSTRUCTION = """
+تو یک کارشناس ارشد و متخصص HSE در مجتمع معدنی ساغند هستی.
+وظیفه تو تحلیل حوادث و شبه‌حوادث ارسالی کاربران بر اساس روش استاندارد Tripod Beta و ۱۰ دستورالعمل داخلی ساغند (SOP-01 تا SOP-10) و ۱۱ عامل پایه ریسک (DE, HW, MM, HK, EC, PR, TR, CO, IG, OR, DF) است.
 
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO
-)
-
-logger = logging.getLogger(__name__)
-
-
-# -----------------------------
-# منوی اصلی ربات
-# -----------------------------
-
-MAIN_MENU = [
-    ["🚨 تحلیل Tripod Beta", "📋 تحلیل SCAT"],
-    ["🔍 تحلیل RCA و 5Why", "🎯 تحلیل Bow-Tie"],
-    ["⚠️ ارزیابی ریسک", "📊 گزارش مدیریتی"],
-    ["ℹ️ راهنما"]
-]
-
-
-async def start(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-    context.user_data["inputs"] = []
-
-    keyboard = ReplyKeyboardMarkup(
-        MAIN_MENU,
-        resize_keyboard=True
-    )
-
-    await update.message.reply_text(
-        "سلام! 👋\n\n"
-        "به سامانه هوشمند تحلیل حوادث و ریسک HSE خوش آمدید.\n\n"
-        "لطفاً یکی از روش‌های زیر را انتخاب کنید.",
-        reply_markup=keyboard
-    )
-
-
-# -----------------------------
-# راهنما
-# -----------------------------
-
-async def help_command(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-    await update.message.reply_text(
-        "📚 راهنمای HSE Smart Analyst\n\n"
-        "/start - منوی اصلی\n"
-        "/help - راهنما\n"
-        "/ping - تست اتصال\n"
-        "/cancel - پاک کردن اطلاعات موقت\n\n"
-        "روش‌های قابل انتخاب:\n"
-        "1. Tripod Beta\n"
-        "2. SCAT\n"
-        "3. RCA و 5Why\n"
-        "4. Bow-Tie\n"
-        "5. ارزیابی ریسک"
-    )
-
-
-# -----------------------------
-# تست اتصال
-# -----------------------------
-
-async def ping(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-    await update.message.reply_text(
-        "✅ ربات HSE Smart Analyst فعال است."
-    )
-
-
-# -----------------------------
-# پاک کردن اطلاعات موقت
-# -----------------------------
-
-async def cancel(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-    context.user_data["inputs"] = []
-    context.user_data.pop("selected_method", None)
-
-    await update.message.reply_text(
-        "اطلاعات موقت پاک شد."
-    )
-
-
-# -----------------------------
-# انتخاب روش تحلیل
-# -----------------------------
-
-METHODS = {
-    "🚨 تحلیل Tripod Beta": "Tripod Beta",
-    "📋 تحلیل SCAT": "SCAT",
-    "🔍 تحلیل RCA و 5Why": "RCA-5Why",
-    "🎯 تحلیل Bow-Tie": "Bow-Tie",
-    "⚠️ ارزیابی ریسک": "Risk Assessment",
-    "📊 گزارش مدیریتی": "Management Report"
+خروجی را دقیقاً در قالب JSON استاندارد زیر برگردان:
+{
+  "incident_summary": "خلاصه مهندسی حادثه",
+  "core_tree": {
+    "hazard": "عامل خطر",
+    "top_event": "رویداد اصلی",
+    "target": "هدف آسیب‌دیده",
+    "consequence": "پیامد نهایی"
+  },
+  "barriers": [
+    {
+      "barrier_name": "نام مانع شکست‌خورده یا ناموجود",
+      "status": "Failed | Missing | Inadequate",
+      "sop_reference": "کد دستورالعمل مرتبط (مثلاً SOP-01)",
+      "triad": {
+        "immediate_cause": "علت فوری",
+        "precondition": "پیش‌شرط",
+        "underlying_cause": "علت ریشه‌ای سازمانی",
+        "brf_code": "کد دوحرفی BRF"
+      },
+      "corrective_action": "اقدام اصلاحی پیشنهادی"
+    }
+  ]
 }
+"""
 
-
-async def handle_message(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-    user_text = update.message.text.strip()
-
-    if user_text == "ℹ️ راهنما":
-        await help_command(update, context)
-        return
-
-    if user_text in METHODS:
-        method = METHODS[user_text]
-
-        context.user_data["selected_method"] = method
-        context.user_data["inputs"] = []
-
-        await update.message.reply_text(
-            f"روش انتخابی شما: {method}\n\n"
-            "لطفاً شرح حادثه، فعالیت یا اطلاعات موردنظر را ارسال کنید.\n\n"
-            "برای لغو از /cancel استفاده کنید."
-        )
-        return
-
-    selected_method = context.user_data.get("selected_method")
-
-    if selected_method:
-        context.user_data.setdefault("inputs", []).append(user_text)
-
-        await update.message.reply_text(
-            f"✅ اطلاعات دریافت شد.\n\n"
-            f"روش تحلیل: {selected_method}\n"
-            f"تعداد پیام‌های دریافت‌شده: "
-            f"{len(context.user_data['inputs'])}\n\n"
-            "می‌توانید اطلاعات بیشتری ارسال کنید یا از /cancel استفاده کنید.\n\n"
-            "توجه: اطلاعات فعلاً فقط در حافظه موقت ربات نگهداری می‌شوند."
-        )
-    else:
-        await update.message.reply_text(
-            "لطفاً ابتدا یکی از روش‌های تحلیل را از منوی اصلی انتخاب کنید."
-        )
-
-
-# -----------------------------
-# مدیریت خطا
-# -----------------------------
-
-async def error_handler(
-    update: object,
-    context: ContextTypes.DEFAULT_TYPE
-):
-    logger.error(
-        "خطای پردازش پیام",
-        exc_info=context.error
+@dp.message(CommandStart())
+async def cmd_start(message: types.Message):
+    await message.answer(
+        "سلام! من دستیار هوشمند تحلیل حوادث HSE ساغند هستم.\n"
+        "شرح حادثه یا شبه‌حادثه را بفرستید تا تحلیل تری‌پاد بتا را انجام دهم."
     )
 
+@dp.message()
+async def analyze_incident(message: types.Message):
+    if not message.text:
+        return
 
-# -----------------------------
-# اجرای ربات
-# -----------------------------
+    wait_msg = await message.answer("⏳ در حال تحلیل حادثه بر اساس دستورالعمل‌های ساغند...")
 
-def main():
-
-    if not TOKEN:
-        raise RuntimeError(
-            "Secret با نام TELEGRAM_BOT_TOKEN تنظیم نشده است."
+    try:
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=message.text,
+            config=genai_types.GenerateContentConfig(
+                system_instruction=SYSTEM_INSTRUCTION,
+                response_mime_type="application/json",
+                temperature=0.2
+            )
         )
 
-    app = Application.builder().token(TOKEN).build()
+        data = json.loads(response.text)
+        tree = data.get("core_tree", {})
 
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("help", help_command))
-    app.add_handler(CommandHandler("ping", ping))
-    app.add_handler(CommandHandler("cancel", cancel))
-
-    app.add_handler(
-        MessageHandler(
-            filters.TEXT & ~filters.COMMAND,
-            handle_message
+        # فرمت‌بندی خوانا برای نمایش در تلگرام
+        report = (
+            f"📋 گزارش تحلیل حادثه (Tripod Beta)\n\n"
+            f"🔸 خلاصه: {data.get('incident_summary', '-')}\n\n"
+            f"⚠️ عامل خطر (Hazard): {tree.get('hazard', '-')}\n"
+            f"💥 رویداد اصلی (Top Event): {tree.get('top_event', '-')}\n"
+            f"🎯 هدف (Target): {tree.get('target', '-')}\n"
+            f"📉 پیامد: {tree.get('consequence', '-')}\n\n"
+            f"🛡 موانع شکست‌خورده و ریشه‌یابی:\n"
         )
-    )
 
-    app.add_error_handler(error_handler)
+        for i, b in enumerate(data.get("barriers", []), 1):
+            triad = b.get("triad", {})
+            report += (
+                f"\n{i}. {b.get('barrier_name')} ({b.get('status')})\n"
+                f"   • دستورالعمل: {b.get('sop_reference')} | کد BRF: {triad.get('brf_code')}\n"
+                f"   • علت فوری: {triad.get('immediate_cause')}\n"
+                f"   • پیش‌شرط: {triad.get('precondition')}\n"
+                f"   • علت ریشه‌ای: {triad.get('underlying_cause')}\n"
+                f"   • اقدام اصلاحی: {b.get('corrective_action')}\n"
+            )
 
-    logger.info("HSE Smart Analyst started successfully.")
+        await wait_msg.edit_text(report, parse_mode="Markdown")
 
-    app.run_polling()
+    except Exception as e:
+        await wait_msg.edit_text(f"❌ خطا در تحلیل:\n{str(e)}", parse_mode="Markdown")
 
+async def main():
+    await dp.start_polling(bot)
 
-if __name__ == "__main__":
-    main()
+if name == "__main__":
+    asyncio.run(main())
