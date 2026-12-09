@@ -1,8 +1,10 @@
 import os
 import json
+import base64
 import asyncio
-from aiogram import Bot, Dispatcher, types
+from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import CommandStart
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from google import genai
 from google.genai import types as genai_types
 
@@ -14,7 +16,9 @@ bot = Bot(token=TELEGRAM_TOKEN)
 dp = Dispatcher()
 client = genai.Client(api_key=GEMINI_API_KEY)
 
-# قوانین و دستورالعمل‌های اجرایی مجتمع معدنی ساغند
+# حافظه موقت برای نگهداری تحلیل‌های در انتظار تایید
+pending_analyses = {}
+
 SYSTEM_INSTRUCTION = """
 تو یک کارشناس ارشد و متخصص HSE در مجتمع معدنی ساغند هستی.
 وظیفه تو تحلیل حوادث و شبه‌حوادث ارسالی کاربران بر اساس روش استاندارد Tripod Beta و ۱۰ دستورالعمل داخلی ساغند (SOP-01 تا SOP-10) و ۱۱ عامل پایه ریسک (DE, HW, MM, HK, EC, PR, TR, CO, IG, OR, DF) است.
@@ -45,11 +49,46 @@ SYSTEM_INSTRUCTION = """
 }
 """
 
+def build_mermaid_url(data: dict) -> str:
+    """تبدیل ساختار JSON تری‌پاد بتا به لینک تصویر نمودار درختی"""
+    tree = data.get("core_tree", {})
+    hazard = tree.get("hazard", "عامل خطر").replace('"', "'")
+    event = tree.get("top_event", "رویداد اصلی").replace('"', "'")
+    target = tree.get("target", "هدف").replace('"', "'")
+    consequence = tree.get("consequence", "پیامد").replace('"', "'")
+
+    lines = [
+        "graph LR",
+        f'    H["⚠️ عامل خطر:<br/>{hazard}"] --> E["💥 رویداد اصلی:<br/>{event}"]',
+        f'    T["🎯 هدف:<br/>{target}"] --> E',
+        f'    E --> C["📉 پیامد:<br/>{consequence}"]'
+    ]
+
+    for i, b in enumerate(data.get("barriers", []), 1):
+        b_name = b.get("barrier_name", "مانع").replace('"', "'")
+        b_status = b.get("status", "")
+        brf = b.get("triad", {}).get("brf_code", "")
+        sop = b.get("sop_reference", "")
+        lines.append(f'    B{i}["🛡 {b_name}<br/>({b_status} | {sop} - {brf})"] -.-> E')
+
+    mermaid_code = "\n".join(lines)
+    encoded = base64.urlsafe_b64encode(mermaid_code.encode("utf-8")).decode("utf-8")
+    return f"https://mermaid.ink/img/{encoded}?bgColor=white"
+
+def get_approval_keyboard(analysis_id: str) -> InlineKeyboardMarkup:
+    """ایجاد دکمه‌های گیت تایید انسانی"""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✅ تایید نهایی گزارش", callback_data=f"approve:{analysis_id}"),
+            InlineKeyboardButton(text="✏️ نیاز به اصلاح", callback_data=f"reject:{analysis_id}")
+        ]
+    ])
+
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
     await message.answer(
-        "سلام! من دستیار هوشمند تحلیل حوادث HSE ساغند هستم.\n"
-        "شرح حادثه یا شبه‌حادثه را بفرستید تا تحلیل تری‌پاد بتا را انجام دهم."
+        "سلام! دستیار هوشمند تحلیل حوادث HSE ساغند آماده است.\n"
+        "شرح حادثه یا شبه‌حادثه را ارسال کنید تا نمودار درختی تری‌پاد بتا و گزارش آن تولید شود."
     )
 
 @dp.message()
@@ -57,7 +96,7 @@ async def analyze_incident(message: types.Message):
     if not message.text:
         return
 
-    wait_msg = await message.answer("⏳ در حال تحلیل حادثه بر اساس دستورالعمل‌های ساغند...")
+    wait_msg = await message.answer("⏳ در حال تحلیل حادثه و رسم نمودار تری‌پاد بتا...")
 
     try:
         response = client.models.generate_content(
@@ -72,36 +111,4 @@ async def analyze_incident(message: types.Message):
 
         data = json.loads(response.text)
         tree = data.get("core_tree", {})
-
-        # فرمت‌بندی خوانا برای نمایش در تلگرام
-        report = (
-            f"📋 گزارش تحلیل حادثه (Tripod Beta)\n\n"
-            f"🔸 خلاصه: {data.get('incident_summary', '-')}\n\n"
-            f"⚠️ عامل خطر (Hazard): {tree.get('hazard', '-')}\n"
-            f"💥 رویداد اصلی (Top Event): {tree.get('top_event', '-')}\n"
-            f"🎯 هدف (Target): {tree.get('target', '-')}\n"
-            f"📉 پیامد: {tree.get('consequence', '-')}\n\n"
-            f"🛡 موانع شکست‌خورده و ریشه‌یابی:\n"
-        )
-
-        for i, b in enumerate(data.get("barriers", []), 1):
-            triad = b.get("triad", {})
-            report += (
-                f"\n{i}. {b.get('barrier_name')} ({b.get('status')})\n"
-                f"   • دستورالعمل: {b.get('sop_reference')} | کد BRF: {triad.get('brf_code')}\n"
-                f"   • علت فوری: {triad.get('immediate_cause')}\n"
-                f"   • پیش‌شرط: {triad.get('precondition')}\n"
-                f"   • علت ریشه‌ای: {triad.get('underlying_cause')}\n"
-                f"   • اقدام اصلاحی: {b.get('corrective_action')}\n"
-            )
-
-        await wait_msg.edit_text(report, parse_mode="Markdown")
-
-    except Exception as e:
-        await wait_msg.edit_text(f"❌ خطا در تحلیل:\n{str(e)}", parse_mode="Markdown")
-
-async def main():
-    await dp.start_polling(bot)
-
-if name == "__main__":
-    asyncio.run(main())
+        chart_url = build_mermaid_url(data)
